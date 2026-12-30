@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+*.local
+
+# Offline AI models & copied ONNX Runtime WASM binaries (fetched/generated at build time)
+public/models/*
+!public/models/.gitkeep
+public/ort/*
+!public/ort/.gitkeep
+
+# Logs & OS / Editor files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Local prompt doc
+项目开发.md

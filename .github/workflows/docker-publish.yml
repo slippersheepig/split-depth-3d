@@ -1,0 +1,157 @@
+name: Build & Publish Multi-Arch Docker Image
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile'
+      - 'nginx.conf'
+      - 'vite.config.ts'
+      - 'tsconfig.json'
+      - 'index.html'
+      - '.github/workflows/docker-publish.yml'
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: 'Target container platforms (comma-separated)'
+        required: false
+        default: 'linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/386,linux/ppc64le,linux/s390x,linux/riscv64'
+        type: string
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GHCR_REGISTRY: ghcr.io
+  DEFAULT_PLATFORMS: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6,linux/386,linux/ppc64le,linux/s390x,linux/riscv64
+
+jobs:
+  build-and-push:
+    name: Multi-Platform Buildx (8 Architectures)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Normalize image names & detect registries
+        id: prep
+        shell: bash
+        env:
+          DOCKERHUB_USER_SECRET: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_USER_VAR: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN_SECRET: ${{ secrets.DOCKERHUB_TOKEN }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          REPO_NAME="$(echo "${REPO_LOWER}" | cut -d'/' -f2)"
+          IMAGES="${GHCR_REGISTRY}/${REPO_LOWER}"
+
+          DH_USER="${DOCKERHUB_USER_SECRET:-${DOCKERHUB_USER_VAR:-}}"
+          ENABLE_DOCKERHUB="false"
+          if [[ -n "${DH_USER}" && -n "${DOCKERHUB_TOKEN_SECRET}" ]]; then
+            DH_USER_LOWER="$(echo "${DH_USER}" | tr '[:upper:]' '[:lower:]')"
+            IMAGES="${IMAGES},docker.io/${DH_USER_LOWER}/${REPO_NAME}"
+            ENABLE_DOCKERHUB="true"
+          fi
+
+          PLATFORMS="${INPUT_PLATFORMS:-${DEFAULT_PLATFORMS}}"
+
+          echo "ghcr_image=${GHCR_REGISTRY}/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "images=${IMAGES}" >> "$GITHUB_OUTPUT"
+          echo "enable_dockerhub=${ENABLE_DOCKERHUB}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_user=${DH_USER}" >> "$GITHUB_OUTPUT"
+          echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU multi-architecture emulation
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.GHCR_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional, auto-enabled when secrets exist)
+        if: github.event_name != 'pull_request' && steps.prep.outputs.enable_dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ steps.prep.outputs.dockerhub_user }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract OCI Docker metadata, tags & labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.prep.outputs.images }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push multi-platform container image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          pull: true
+          platforms: ${{ steps.prep.outputs.platforms }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Generate artifact build provenance attestation
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.prep.outputs.ghcr_image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Write multi-platform publish summary
+        shell: bash
+        run: |
+          {
+            echo "### SplitDepth 3D Studio Container Build Summary"
+            echo ""
+            echo "- **Platforms Built**: \`${{ steps.prep.outputs.platforms }}\`"
+            echo "- **Pushed to Registry**: \`${{ github.event_name != 'pull_request' }}\`"
+            echo "- **Image Digest**: \`${{ steps.build.outputs.digest }}\`"
+            echo "- **Tags**:"
+            echo '```text'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

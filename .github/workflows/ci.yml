@@ -1,0 +1,61 @@
+name: CI Build & Security Verification
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Build, Offline Asset Check & Security Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: 'npm'
+
+      - name: Install dependencies cleanly
+        run: npm ci --ignore-scripts
+
+      - name: Copy ONNX Runtime Web WASM binaries
+        run: node scripts/copy-ort-wasm.mjs
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify offline WASM assets & zero hardcoded external CDNs in app code
+        shell: bash
+        run: |
+          set -euo pipefail
+          WASM_FILES=$(find dist/ort -maxdepth 1 -name '*.wasm' | wc -l)
+          echo "Found ${WASM_FILES} .wasm files in dist/ort/"
+          if [[ "${WASM_FILES}" -lt 1 ]]; then
+            echo "Error: Missing .wasm files in dist/ort/" >&2
+            exit 1
+          fi
+
+          if grep -RInE 'https?://(cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com)' src/ index.html; then
+            echo "Error: External CDN reference detected in source files!" >&2
+            exit 1
+          fi
+          echo "Offline static asset check passed."
+
+      - name: Run npm security audit (high/critical threshold)
+        run: npm audit --audit-level=high

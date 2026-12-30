@@ -1,0 +1,200 @@
+name: Scheduled Dependency Update & Security Audit
+
+on:
+  # Runs automatically every Monday at 02:00 UTC (10:00 CST)
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      update_target:
+        description: 'Version upgrade scope for npm-check-updates'
+        required: false
+        default: 'minor'
+        type: choice
+        options:
+          - minor
+          - patch
+          - latest
+      delivery_mode:
+        description: 'How verified updates should be delivered'
+        required: false
+        default: 'pr-with-fallback'
+        type: choice
+        options:
+          - pr-with-fallback
+          - pr-only
+          - direct-commit
+
+concurrency:
+  group: auto-update-deps
+  cancel-in-progress: false
+
+jobs:
+  update-and-audit:
+    name: Upgrade Dependencies, Verify Build & Remediate Vulnerabilities
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: 'npm'
+
+      - name: Upgrade npm dependencies & apply security patches
+        id: upgrade
+        shell: bash
+        env:
+          UPDATE_TARGET: ${{ inputs.update_target || 'minor' }}
+        run: |
+          set -euo pipefail
+          echo "Running npm-check-updates (target=${UPDATE_TARGET}) ..."
+          npx --yes npm-check-updates --upgrade --target "${UPDATE_TARGET}"
+
+          echo "Regenerating lockfile and installing updated packages ..."
+          npm install --ignore-scripts
+
+          echo "Applying non-breaking npm audit security fixes ..."
+          npm audit fix --ignore-scripts || true
+
+          if [[ -n "$(git status --porcelain package.json package-lock.json)" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Detected dependency updates:"
+            git diff package.json || true
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "All dependencies are already at the latest allowed versions."
+          fi
+
+      - name: Verify offline WASM copy, TypeScript types & production build
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/copy-ort-wasm.mjs
+          npm run typecheck
+          npm run build
+
+          WASM_COUNT=$(find dist/ort -maxdepth 1 -name '*.wasm' | wc -l)
+          if [[ "${WASM_COUNT}" -lt 1 ]]; then
+            echo "Error: No .wasm files found in dist/ort after build!" >&2
+            exit 1
+          fi
+          echo "Verified ${WASM_COUNT} WASM binaries in dist/ort."
+
+      - name: Run npm security vulnerability audit
+        id: audit
+        shell: bash
+        run: |
+          set +e
+          AUDIT_OUT=$(npm audit --audit-level=high 2>&1)
+          AUDIT_EXIT=$?
+          set -e
+
+          echo "${AUDIT_OUT}"
+          {
+            echo "### npm Security Audit Report"
+            echo '```text'
+            echo "${AUDIT_OUT}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${AUDIT_EXIT}" -ne 0 && "${{ steps.upgrade.outputs.changed }}" != "true" ]]; then
+            echo "::warning::High/Critical vulnerabilities detected without an automatic semver patch. Review npm audit report in job summary."
+          fi
+          echo "audit_exit=${AUDIT_EXIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Deliver verified dependency updates (PR or Direct Commit)
+        if: steps.upgrade.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DELIVERY_MODE: ${{ inputs.delivery_mode || vars.AUTO_UPDATE_MODE || 'pr-with-fallback' }}
+          UPDATE_TARGET: ${{ inputs.update_target || 'minor' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEFAULT_BRANCH="${GITHUB_REF_NAME}"
+          UPDATE_BRANCH="chore/auto-update-deps"
+          TODAY="$(date -u +'%Y-%m-%d')"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          DIFF_SUMMARY="$(git diff package.json | grep -E '^[+-]\s+\"' | grep -v '\"version\"' || echo 'Transitive lockfile security updates')"
+
+          commit_Directly() {
+            git checkout "${DEFAULT_BRANCH}"
+            git add package.json package-lock.json
+            git commit -m "chore(deps): automated ${UPDATE_TARGET} dependency & security update (${TODAY})"
+            git push origin "${DEFAULT_BRANCH}"
+            echo "Pushed verified dependency updates directly to ${DEFAULT_BRANCH}."
+
+            # Trigger multi-arch Docker image rebuild since GITHUB_TOKEN pushes do not trigger on.push
+            gh workflow run docker-publish.yml --ref "${DEFAULT_BRANCH}" || true
+          }
+
+          if [[ "${DELIVERY_MODE}" == "direct-commit" ]]; then
+            commit_Directly
+            exit 0
+          fi
+
+          git checkout -B "${UPDATE_BRANCH}"
+          git add package.json package-lock.json
+          git commit -m "chore(deps): automated ${UPDATE_TARGET} dependency & security update (${TODAY})"
+          git push --force origin "${UPDATE_BRANCH}"
+
+          PR_BODY=$(cat <<EOF
+          ## Automated Dependency & Security Update (${TODAY})
+
+          - **Upgrade Scope**: \`${UPDATE_TARGET}\` + \`npm audit fix\`
+          - **Verification Passed**: \`copy-ort-wasm\` ✅ · \`tsc --noEmit\` ✅ · \`vite build\` ✅
+
+          ### package.json Diff
+          \`\`\`diff
+          ${DIFF_SUMMARY}
+          \`\`\`
+          EOF
+          )
+
+          EXISTING_PR=$(gh pr list --head "${UPDATE_BRANCH}" --base "${DEFAULT_BRANCH}" --json number --jq '.[0].number // empty' || true)
+          if [[ -n "${EXISTING_PR}" ]]; then
+            gh pr edit "${EXISTING_PR}" \
+              --title "chore(deps): automated dependency & security update (${TODAY})" \
+              --body "${PR_BODY}"
+            echo "Updated existing Pull Request #${EXISTING_PR}."
+            gh pr merge "${EXISTING_PR}" --auto --squash || true
+            exit 0
+          fi
+
+          set +e
+          PR_CREATE_OUT=$(gh pr create \
+            --base "${DEFAULT_BRANCH}" \
+            --head "${UPDATE_BRANCH}" \
+            --title "chore(deps): automated dependency & security update (${TODAY})" \
+            --body "${PR_BODY}" 2>&1)
+          PR_EXIT=$?
+          set -e
+
+          if [[ "${PR_EXIT}" -eq 0 ]]; then
+            echo "Created Pull Request: ${PR_CREATE_OUT}"
+            gh pr merge "${UPDATE_BRANCH}" --auto --squash || true
+          elif [[ "${DELIVERY_MODE}" == "pr-with-fallback" ]] && echo "${PR_CREATE_OUT}" | grep -qi "not permitted to create or approve pull requests"; then
+            echo "::notice::Repo setting 'Allow GitHub Actions to create and approve pull requests' is not enabled; falling back to direct verified commit on ${DEFAULT_BRANCH}."
+            git reset --hard "origin/${DEFAULT_BRANCH}"
+            git merge --squash "${UPDATE_BRANCH}"
+            git commit -m "chore(deps): automated ${UPDATE_TARGET} dependency & security update (${TODAY})"
+            git push origin "${DEFAULT_BRANCH}"
+            git push origin --delete "${UPDATE_BRANCH}" || true
+            gh workflow run docker-publish.yml --ref "${DEFAULT_BRANCH}" || true
+          else
+            echo "${PR_CREATE_OUT}" >&2
+            exit "${PR_EXIT}"
+          fi

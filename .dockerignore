@@ -1,0 +1,15 @@
+node_modules
+dist
+dist-ssr
+.git
+.github
+.vscode
+.idea
+*.log
+*.local
+public/models/*
+!public/models/.gitkeep
+public/ort/*
+!public/ort/.gitkeep
+README.md
+项目开发.md
