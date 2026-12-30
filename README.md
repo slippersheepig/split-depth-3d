@@ -108,7 +108,7 @@ docker build -t split-depth-3d:local .
 
 ## 技术栈与目录结构
 
-- **前端框架**：React 18 + TypeScript + Vite + Tailwind CSS
+- **前端框架**：React 19 + TypeScript + Vite + Tailwind CSS
 - **端侧推理**：`@huggingface/transformers` + ONNX Runtime Web (`wasm` + `INT8`)
 - **深度模型**：[Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small)
 - **容器托管**：Multi-stage Docker (`node:alpine` -> `nginx:alpine`)

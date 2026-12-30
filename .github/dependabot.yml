@@ -10,7 +10,21 @@ updates:
       timezone: "Asia/Shanghai"
     open-pull-requests-limit: 10
     groups:
-      production-And-dev-minor-patch:
+      # Always upgrade React & its TypeScript types together (including major versions)
+      # to prevent peer-dependency ERESOLVE conflicts across split PRs.
+      react-ecosystem:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+      vite-and-tailwind:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "tailwindcss"
+          - "@tailwindcss/*"
+      production-and-dev-minor-patch:
         update-types:
           - "minor"
           - "patch"
@@ -40,6 +54,10 @@ updates:
       time: "02:00"
       timezone: "Asia/Shanghai"
     open-pull-requests-limit: 5
+    groups:
+      all-actions:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "github-actions"
