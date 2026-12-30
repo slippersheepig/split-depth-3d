@@ -135,7 +135,7 @@ jobs:
       - name: Generate artifact build provenance attestation
         if: github.event_name != 'pull_request'
         continue-on-error: true
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ steps.prep.outputs.ghcr_image }}
           subject-digest: ${{ steps.build.outputs.digest }}
